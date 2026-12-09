@@ -2,8 +2,11 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crate::auth;
 use crate::build::{self, BuildOptions};
 use crate::container::{
     self, CreateOptions, MountSpec,
@@ -103,6 +106,7 @@ pub fn pull(
 ) -> Result<()> {
     store.ensure()?;
     let reference = ImageReference::parse(image)?;
+    let (username, password) = resolve_credentials(&reference.registry, username, password)?;
     let client = RegistryClient::new(insecure, username, password);
     let record = client.pull(store, &reference, platform)?;
     println!("{}", record.digest);
@@ -123,10 +127,148 @@ pub fn push(
     insecure: bool,
 ) -> Result<()> {
     let reference = ImageReference::parse(image)?;
+    let (username, password) = resolve_credentials(&reference.registry, username, password)?;
     let client = RegistryClient::new(insecure, username, password);
     client.push(store, &reference)?;
     println!("pushed {}", reference.canonical_name());
     Ok(())
+}
+
+pub fn login(
+    store: &Store,
+    registry: &str,
+    username: Option<String>,
+    password: Option<String>,
+    password_stdin: bool,
+    get_login: bool,
+    insecure: bool,
+) -> Result<()> {
+    let registry = auth::normalize_registry(registry)?;
+    if get_login {
+        match auth::username(&registry)? {
+            Some(username) => {
+                println!("{username}");
+                return Ok(());
+            }
+            None => bail!("not logged in to {registry}"),
+        }
+    }
+
+    let username = match username.filter(|value| !value.is_empty()) {
+        Some(username) => username,
+        None if password_stdin => prompt_username_from_tty()?,
+        None => prompt_line("Username: ")?,
+    };
+    if username.is_empty() {
+        bail!("username cannot be empty");
+    }
+
+    let password = if password_stdin {
+        if password.is_some() {
+            bail!("--password and --password-stdin cannot be used together");
+        }
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        match password {
+            Some(password) => password,
+            None => prompt_password("Password: ")?,
+        }
+    };
+    if password.is_empty() {
+        bail!("password cannot be empty");
+    }
+
+    let client = RegistryClient::new(
+        insecure,
+        Some(username.clone()),
+        Some(password.clone()),
+    );
+    client.check_login(store, &registry)?;
+    auth::store(&registry, &username, &password)?;
+    println!("Login Succeeded!");
+    Ok(())
+}
+
+pub fn logout(registry: &str) -> Result<()> {
+    let registry = auth::normalize_registry(registry)?;
+    if auth::remove(&registry)? {
+        println!("Removed login credentials for {registry}");
+    } else {
+        println!("Not logged in to {registry}");
+    }
+    Ok(())
+}
+
+fn resolve_credentials(
+    registry: &str,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<(Option<String>, Option<String>)> {
+    match (username, password) {
+        (Some(username), Some(password)) => Ok((Some(username), Some(password))),
+        (None, None) => Ok(auth::credentials(registry)?
+            .map(|(username, password)| (Some(username), Some(password)))
+            .unwrap_or((None, None))),
+        _ => bail!(
+            "provide both --username and --password, or store them with `kire login {registry}`"
+        ),
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    let mut stderr = std::io::stderr().lock();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn prompt_username_from_tty() -> Result<String> {
+    use std::fs::OpenOptions;
+    if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        write!(tty, "Username: ")?;
+        tty.flush()?;
+        let mut line = String::new();
+        std::io::BufReader::new(tty).read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    bail!("--username is required with --password-stdin when no terminal is available")
+}
+
+fn prompt_password(prompt: &str) -> Result<String> {
+    let mut stderr = std::io::stderr().lock();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    let is_terminal = stdin.is_terminal();
+    let mut saved: Option<libc::termios> = None;
+    if is_terminal {
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut term) } == 0 {
+            let previous = term;
+            term.c_lflag &= !libc::ECHO;
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &term);
+            }
+            saved = Some(previous);
+        }
+    }
+
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if let Some(previous) = saved {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &previous);
+        }
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 pub fn images(store: &Store, quiet: bool) -> Result<()> {
@@ -595,6 +737,7 @@ pub fn info(store: &Store) -> Result<()> {
     println!("  OS:           {}", std::env::consts::OS);
     println!("  Arch:         {}", std::env::consts::ARCH);
     println!("  Store:        {}", store.root.display());
+    println!("  Auth file:    {}", auth::auth_file_path().display());
     println!("  Images:       {images}");
     println!("  Containers:   {containers}");
     println!("  Isolation:    chroot (native Haiku), bindfs /dev, no namespaces or cgroups");

@@ -29,8 +29,10 @@ isolation primitive.
   host's `/boot/system/packages` and resolving missing shared libraries.
 * `run`, `create`, `start`, `stop`, `restart`, `rm`, `ps`, `exec`, `logs`,
   `inspect` — podman-style container lifecycle.
-* `pull`, `push` — OCI Distribution / Docker Registry v2, Bearer token auth,
-  manifest lists and platform selection.
+* `pull`, `push` — OCI Distribution / Docker Registry v2, Bearer token and
+  Basic auth, manifest lists and platform selection.
+* `login`, `logout` — store registry credentials and use them automatically for
+  `pull`, `push`, and build-time base-image pulls.
 * `build` — Dockerfile/Containerfile syntax with `FROM`, `RUN`, `COPY`, `ADD`,
   `ENV`, `ARG`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `SHELL`, `LABEL`,
   `EXPOSE`, and `VOLUME`.
@@ -134,6 +136,39 @@ kire export haiku:latest haiku-rootfs.tar
 kire import haiku-rootfs.tar haiku:imported
 ```
 
+## Registry login
+
+`kire` stores credentials for remote registries and reuses them automatically.
+
+```sh
+kire login docker.io
+kire login -u myuser --password-stdin ghcr.io
+kire login --get-login ghcr.io
+kire logout ghcr.io
+```
+
+`kire login REGISTRY` prompts for a username and a hidden password. Use
+`--password-stdin` for CI pipelines (with `-u` when there is no terminal).
+Credentials are validated against the registry before being saved.
+
+The auth file defaults to `$HOME/.config/kire/auth.json`; override it with
+`KIRE_AUTHFILE`. It uses the Docker-compatible `auths` format with a base64
+`auth` field and is written with mode `0600`:
+
+```json
+{
+  "auths": {
+    "docker.io": {
+      "auth": "dXNlcjpwYXNzd29yZA=="
+    }
+  }
+}
+```
+
+Base64 is encoding, not encryption. Protect the file as you would a password
+file. `pull`, `push`, and `build` use stored credentials by default;
+`--username`/`--password` override them for a single command.
+
 ## How it works
 
 ### Root filesystem from Haiku packages
@@ -213,8 +248,10 @@ uncompressed tar; the stored blob is gzip-compressed.
 
 ```
 kire bootstrap [--tag haiku:latest] [--package-dir DIR] [--package GLOB]
-kire pull [--platform OS/ARCH] [-u USER] [-p PASS] IMAGE
-kire push [-u USER] [-p PASS] IMAGE
+kire pull [--platform OS/ARCH] [-u USER] [-p PASS] [--no-tls-verify] IMAGE
+kire push [-u USER] [-p PASS] [--no-tls-verify] IMAGE
+kire login [-u USER] [-p PASS | --password-stdin] [--get-login] [--no-tls-verify] REGISTRY
+kire logout REGISTRY
 kire images [-q]
 kire rmi [-f] IMAGE...
 kire tag SRC DST
@@ -272,12 +309,17 @@ kire info
   `logs` in `stdio.log`.
 * `push` is implemented against the standard registry v2 upload flow but is
   less battle-tested than `pull`.
+* Registry credentials are stored inline in a Docker-compatible `auths` file;
+  external `credsStore`/credential helper configurations are not read.
 * The store has no cross-process lock; concurrent mutating commands can race.
 
 ## Store location
 
 Defaults to `$HOME/.local/share/kire`. Override with `--root DIR` or
 `KIRE_ROOT`.
+
+Registry credentials default to `$HOME/.config/kire/auth.json` and can be
+overridden with `KIRE_AUTHFILE`.
 
 ## License
 

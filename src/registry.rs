@@ -71,6 +71,13 @@ impl RegistryClient {
             response = self.get(store, &manifest_url, &[("Accept", MANIFEST_ACCEPT)], &auth)?;
         }
         if response.code != 200 {
+            if response.code == 401 && self.username.is_none() {
+                bail!(
+                    "authentication required for {}; run `kire login {}`",
+                    reference.repository,
+                    reference.registry
+                );
+            }
             bail!(
                 "registry returned HTTP {} for {}: {}",
                 response.code,
@@ -323,6 +330,13 @@ impl RegistryClient {
         let response = self.download(store, &url, auth, &destination)?;
         if response.code != 200 {
             let _ = fs::remove_file(&destination);
+            if response.code == 401 && self.username.is_none() {
+                bail!(
+                    "authentication required for {}; run `kire login {}`",
+                    reference.repository,
+                    reference.registry
+                );
+            }
             bail!(
                 "registry returned HTTP {} for blob {}: {}",
                 response.code,
@@ -375,7 +389,10 @@ impl RegistryClient {
                 (Some(username), Some(password)) => {
                     Ok(Auth::Basic(username.clone(), password.clone()))
                 }
-                _ => bail!("registry requires basic authentication; pass --username/--password"),
+                _ => bail!(
+                    "registry requires authentication; run `kire login {}` or pass --username/--password",
+                    reference.registry
+                ),
             };
         }
         if !challenge.to_ascii_lowercase().starts_with("bearer") {
@@ -387,21 +404,12 @@ impl RegistryClient {
             .context("bearer challenge has no realm")?;
         let service = params.get("service");
         let scope = format!("repository:{}:{actions}", reference.repository);
-        let mut token_url = format!(
-            "{realm}{}service={}&scope={}",
-            if realm.contains('?') { '&' } else { '?' },
-            percent_encode(service.map(|s| s.as_str()).unwrap_or("")),
-            percent_encode(&scope)
+        let token_url = build_token_url(
+            realm,
+            service.map(String::as_str),
+            Some(&scope),
+            self.username.as_deref(),
         );
-        if token_url.contains("service=&") {
-            token_url = token_url.replace("service=&", "");
-        }
-        if let Some(username) = &self.username {
-            token_url.push_str(&format!(
-                "&account={}",
-                percent_encode(username)
-            ));
-        }
         let token_response = self.get_with_basic(store, &token_url)?;
         if token_response.code != 200 {
             bail!(
@@ -418,6 +426,68 @@ impl RegistryClient {
             .and_then(|value| value.as_str())
             .context("registry token response had no token")?;
         Ok(Auth::Bearer(token.to_string()))
+    }
+
+    /// Validate username/password against a registry. This performs the same
+    /// challenge dance as pull/push, but does not need a repository scope.
+    pub fn check_login(&self, store: &Store, registry: &str) -> Result<()> {
+        let (username, password) = match (&self.username, &self.password) {
+            (Some(username), Some(password)) => (username, password),
+            _ => bail!("username and password are required"),
+        };
+        let registry = crate::auth::normalize_registry(registry)?;
+        let api_host = if registry == "docker.io" {
+            "registry-1.docker.io"
+        } else {
+            registry.as_str()
+        };
+        let url = format!("https://{api_host}/v2/");
+        let basic = Auth::Basic(username.clone(), password.clone());
+        let response = self.get(store, &url, &[], &basic)?;
+        match response.code {
+            200 => Ok(()),
+            401 => {
+                let challenge = response
+                    .header("www-authenticate")
+                    .context("registry requested authentication without a WWW-Authenticate header")?;
+                if challenge.to_ascii_lowercase().starts_with("basic") {
+                    bail!("authentication failed for {registry}");
+                }
+                if !challenge.to_ascii_lowercase().starts_with("bearer") {
+                    bail!("unsupported registry authentication scheme: {challenge}");
+                }
+                let params = parse_challenge(challenge);
+                let realm = params
+                    .get("realm")
+                    .context("bearer challenge has no realm")?;
+                let token_url = build_token_url(
+                    realm,
+                    params.get("service").map(String::as_str),
+                    params.get("scope").map(String::as_str),
+                    Some(username),
+                );
+                let token_response = self.get_with_basic(store, &token_url)?;
+                if token_response.code != 200 {
+                    bail!(
+                        "authentication failed for {registry} (token endpoint HTTP {})",
+                        token_response.code
+                    );
+                }
+                let value: Value = serde_json::from_slice(&token_response.body)
+                    .context("parsing registry token")?;
+                if value
+                    .get("token")
+                    .or_else(|| value.get("access_token"))
+                    .and_then(|value| value.as_str())
+                    .is_none()
+                {
+                    bail!("authentication failed for {registry}: token response had no token");
+                }
+                Ok(())
+            }
+            403 => bail!("authentication failed for {registry}"),
+            other => bail!("registry {registry} returned HTTP {other}"),
+        }
     }
 
     fn get(
@@ -581,6 +651,33 @@ fn response_body_text(response: &HttpResponse) -> String {
         format!("{}...", &trimmed[..500])
     } else {
         trimmed.to_string()
+    }
+}
+
+fn build_token_url(
+    realm: &str,
+    service: Option<&str>,
+    scope: Option<&str>,
+    account: Option<&str>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(service) = service.filter(|value| !value.is_empty()) {
+        params.push(format!("service={}", percent_encode(service)));
+    }
+    if let Some(scope) = scope.filter(|value| !value.is_empty()) {
+        params.push(format!("scope={}", percent_encode(scope)));
+    }
+    if let Some(account) = account.filter(|value| !value.is_empty()) {
+        params.push(format!("account={}", percent_encode(account)));
+    }
+    if params.is_empty() {
+        realm.to_string()
+    } else {
+        format!(
+            "{realm}{}{}",
+            if realm.contains('?') { '&' } else { '?' },
+            params.join("&")
+        )
     }
 }
 

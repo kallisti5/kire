@@ -89,7 +89,10 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
         Ok(image) => image,
         Err(_) if !options.no_pull => {
             let reference = ImageReference::parse(from_ref)?;
-            let client = RegistryClient::new(false, None, None);
+            let (username, password) = crate::auth::credentials(&reference.registry)?
+                .map(|(username, password)| (Some(username), Some(password)))
+                .unwrap_or((None, None));
+            let client = RegistryClient::new(false, username, password);
             client.pull(store, &reference, None)?
         }
         Err(err) => return Err(err),

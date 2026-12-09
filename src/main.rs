@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod auth;
 mod build;
 mod commands;
 mod container;
@@ -91,8 +92,10 @@ enum Command {
     Pull {
         #[arg(long)]
         platform: Option<String>,
+        /// Registry username (overrides stored credentials)
         #[arg(short = 'u', long)]
         username: Option<String>,
+        /// Registry password (overrides stored credentials)
         #[arg(short = 'p', long)]
         password: Option<String>,
         #[arg(long = "no-tls-verify")]
@@ -101,14 +104,37 @@ enum Command {
     },
     /// Push an image to an OCI/Docker registry
     Push {
+        /// Registry username (overrides stored credentials)
         #[arg(short = 'u', long)]
         username: Option<String>,
+        /// Registry password (overrides stored credentials)
         #[arg(short = 'p', long)]
         password: Option<String>,
         #[arg(long = "no-tls-verify")]
         insecure: bool,
         image: String,
     },
+    /// Log in to a container registry
+    Login {
+        /// Registry username
+        #[arg(short = 'u', long)]
+        username: Option<String>,
+        /// Registry password (prefer --password-stdin)
+        #[arg(short = 'p', long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from stdin
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
+        /// Print the stored username for the registry and exit
+        #[arg(long = "get-login")]
+        get_login: bool,
+        /// Skip TLS certificate verification
+        #[arg(long = "no-tls-verify")]
+        insecure: bool,
+        registry: String,
+    },
+    /// Log out from a container registry
+    Logout { registry: String },
     /// List local images
     Images {
         #[arg(short, long)]
@@ -287,6 +313,29 @@ fn dispatch(store: &Store, command: Command) -> Result<i32> {
             image,
         } => {
             commands::push(store, &image, username, password, insecure)?;
+            Ok(0)
+        }
+        Command::Login {
+            username,
+            password,
+            password_stdin,
+            get_login,
+            insecure,
+            registry,
+        } => {
+            commands::login(
+                store,
+                &registry,
+                username,
+                password,
+                password_stdin,
+                get_login,
+                insecure,
+            )?;
+            Ok(0)
+        }
+        Command::Logout { registry } => {
+            commands::logout(&registry)?;
             Ok(0)
         }
         Command::Images { quiet } => {
