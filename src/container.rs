@@ -528,7 +528,7 @@ pub fn start_container(
     state.finished_at = None;
     save_state(&dir, &state)?;
 
-    setup_mounts(&dir, &mut state)?;
+    setup_mounts(store, &dir, &mut state)?;
     save_state(&dir, &state)?;
 
     let spec = load_spec(&dir)?;
@@ -830,9 +830,9 @@ fn exit_status_code(status: ExitStatus) -> i32 {
     }
 }
 
-pub fn setup_mounts(dir: &Path, state: &mut ContainerState) -> Result<()> {
+pub fn setup_mounts(store: &Store, dir: &Path, state: &mut ContainerState) -> Result<()> {
     let rootfs_dir = dir.join("rootfs");
-    if rootfs::mount_dev(&rootfs_dir)? {
+    if rootfs::mount_dev(&rootfs_dir, &store.tmp_dir())? {
         state.active_mounts.push("dev".to_string());
     }
 

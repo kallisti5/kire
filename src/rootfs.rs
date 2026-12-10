@@ -5,8 +5,175 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::util;
+
+/// Devices that are safe and generally useful inside a container. Everything
+/// else in the host's `/dev` (disks, graphics, input, USB, ...) is hidden when
+/// bindfs supports filtering.
+pub const DEFAULT_DEV_INCLUDE: &str =
+    "null,zero,full,random,urandom,tty,ptmx,pt,tt,console,dprintf";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevFilterMode {
+    Auto,
+    On,
+    Off,
+}
+
+fn dev_filter_mode() -> DevFilterMode {
+    let Some(value) = std::env::var("KIRE_DEV_FILTER").ok() else {
+        return DevFilterMode::Auto;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" | "required" => DevFilterMode::On,
+        "off" | "0" | "false" | "no" | "disabled" => DevFilterMode::Off,
+        _ => DevFilterMode::Auto,
+    }
+}
+
+fn normalize_patterns(value: &str) -> String {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn dev_include() -> String {
+    let include = std::env::var("KIRE_DEV_INCLUDE")
+        .ok()
+        .map(|value| normalize_patterns(&value))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEV_INCLUDE.to_string());
+    with_null_device(include)
+}
+
+/// /dev/null is required by many programs, so keep it even when the user
+/// customizes the allowlist.
+fn with_null_device(include: String) -> String {
+    if include.is_empty() {
+        "null".to_string()
+    } else if include.split(',').any(|pattern| pattern.trim() == "null") {
+        include
+    } else {
+        format!("null,{include}")
+    }
+}
+
+fn dev_exclude() -> Option<String> {
+    std::env::var("KIRE_DEV_EXCLUDE")
+        .ok()
+        .map(|value| normalize_patterns(&value))
+        .filter(|value| !value.is_empty())
+}
+
+/// Returns whether kire would use a filtered `/dev` mount right now.
+pub fn dev_filter_enabled(tmp_dir: &Path) -> bool {
+    dev_filter_mode() != DevFilterMode::Off && bindfs_filter_supported(tmp_dir)
+}
+
+/// Detects whether the installed bindfs add-on understands the `include` and
+/// `exclude` mount parameters.
+///
+/// The reliable check is a short mount probe: mount a temporary directory with
+/// `include=visible` and verify that a sibling file stays hidden. If that is
+/// not possible (for example when `kire info` is run as a non-root user), fall
+/// back to scanning the bindfs add-on for the parameter strings.
+pub fn bindfs_filter_supported(tmp_dir: &Path) -> bool {
+    static SUPPORT: OnceLock<bool> = OnceLock::new();
+    *SUPPORT.get_or_init(|| {
+        let started = std::time::Instant::now();
+        let supported = match probe_bindfs_filter(tmp_dir) {
+            Some(supported) => supported,
+            None => bindfs_module_has_filter_strings(),
+        };
+        util::debug(format!(
+            "bindfs filter support: {} ({} ms)",
+            if supported { "available" } else { "unavailable" },
+            started.elapsed().as_millis()
+        ));
+        supported
+    })
+}
+
+fn probe_bindfs_filter(tmp_dir: &Path) -> Option<bool> {
+    if unsafe { libc::geteuid() } != 0 || !Path::new("/boot/system/bin/mount").is_file() {
+        return None;
+    }
+
+    let base = tmp_dir.join(format!("bindfs-probe-{}", util::random_hex(6)));
+    let source = base.join("source");
+    let target = base.join("target");
+    fs::create_dir_all(&source).ok()?;
+    fs::create_dir_all(&target).ok()?;
+    fs::write(source.join("visible"), b"").ok()?;
+    fs::write(source.join("hidden"), b"").ok()?;
+    fs::write(source.join("excluded"), b"").ok()?;
+
+    struct Cleanup {
+        target: PathBuf,
+        base: PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = unmount_path(&self.target);
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+    let _cleanup = Cleanup {
+        target: target.clone(),
+        base: base.clone(),
+    };
+
+    // Probe both parameters at once: `excluded` is in the include list but
+    // must be removed by the exclude list, while `hidden` is not included.
+    if mount_bind_filtered(
+        &source,
+        &target,
+        true,
+        Some("visible,excluded"),
+        Some("excluded"),
+    )
+    .is_err()
+    {
+        return None;
+    }
+
+    Some(
+        target.join("visible").exists()
+            && !target.join("hidden").exists()
+            && !target.join("excluded").exists(),
+    )
+}
+
+fn bindfs_module_has_filter_strings() -> bool {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("KIRE_BINDFS_MODULE") {
+        candidates.push(PathBuf::from(path));
+    }
+    candidates.extend([
+        PathBuf::from("/boot/system/add-ons/kernel/file_systems/bindfs"),
+        PathBuf::from("/boot/system/non-packaged/add-ons/kernel/file_systems/bindfs"),
+        PathBuf::from("/boot/home/config/non-packaged/add-ons/kernel/file_systems/bindfs"),
+    ]);
+
+    for path in candidates {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes_contain(&bytes, b"include\0") && bytes_contain(&bytes, b"exclude\0") {
+            return true;
+        }
+    }
+    false
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
 
 pub const DEFAULT_PACKAGE_PATTERNS: &[&str] = &[
     "haiku-r1*",
@@ -234,21 +401,60 @@ pub fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn mount_bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
-    fs::create_dir_all(target)
-        .with_context(|| format!("creating mount target {}", target.display()))?;
-    let mount_bin = if Path::new("/boot/system/bin/mount").is_file() {
+fn mount_binary() -> PathBuf {
+    if Path::new("/boot/system/bin/mount").is_file() {
         PathBuf::from("/boot/system/bin/mount")
     } else {
         PathBuf::from("mount")
-    };
+    }
+}
+
+fn unmount_binary() -> PathBuf {
+    if Path::new("/boot/system/bin/unmount").is_file() {
+        PathBuf::from("/boot/system/bin/unmount")
+    } else {
+        PathBuf::from("unmount")
+    }
+}
+
+fn bindfs_parameters(
+    source: &Path,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> String {
+    let mut params = format!("source={}", source.display());
+    if let Some(include) = include.filter(|value| !value.is_empty()) {
+        params.push_str(";include=");
+        params.push_str(include);
+    }
+    if let Some(exclude) = exclude.filter(|value| !value.is_empty()) {
+        params.push_str(";exclude=");
+        params.push_str(exclude);
+    }
+    params
+}
+
+pub fn mount_bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
+    mount_bind_filtered(source, target, readonly, None, None)
+}
+
+pub fn mount_bind_filtered(
+    source: &Path,
+    target: &Path,
+    readonly: bool,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> Result<()> {
+    fs::create_dir_all(target)
+        .with_context(|| format!("creating mount target {}", target.display()))?;
+    let mount_bin = mount_binary();
     let mut cmd = Command::new(&mount_bin);
     cmd.arg("-t").arg("bindfs");
     if readonly {
         cmd.arg("-ro");
     }
     cmd.arg("-p")
-        .arg(format!("source={}", source.display()))
+        .arg(bindfs_parameters(source, include, exclude))
         .arg(target);
     let output = cmd
         .output()
@@ -265,11 +471,7 @@ pub fn mount_bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
 }
 
 pub fn unmount_path(target: &Path) -> Result<()> {
-    let unmount_bin = if Path::new("/boot/system/bin/unmount").is_file() {
-        PathBuf::from("/boot/system/bin/unmount")
-    } else {
-        PathBuf::from("unmount")
-    };
+    let unmount_bin = unmount_binary();
     let output = Command::new(&unmount_bin)
         .arg(target)
         .output()
@@ -287,12 +489,48 @@ pub fn unmount_path(target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn mount_dev(rootfs: &Path) -> Result<bool> {
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    let Ok(parent_metadata) = fs::metadata(parent) else {
+        return false;
+    };
+    metadata.dev() != parent_metadata.dev()
+}
+
+pub fn mount_dev(rootfs: &Path, tmp_dir: &Path) -> Result<bool> {
     let target = rootfs.join("dev");
-    if target.join("null").exists() {
+    if is_mount_point(&target) {
         return Ok(false);
     }
     fs::create_dir_all(&target)?;
+
+    let mode = dev_filter_mode();
+    if mode != DevFilterMode::Off && bindfs_filter_supported(tmp_dir) {
+        let include = dev_include();
+        let exclude = dev_exclude();
+        mount_bind_filtered(
+            Path::new("/dev"),
+            &target,
+            true,
+            Some(&include),
+            exclude.as_deref(),
+        )
+        .context("mounting filtered /dev")?;
+        return Ok(true);
+    }
+
+    if mode == DevFilterMode::On {
+        bail!(
+            "KIRE_DEV_FILTER is enabled, but bindfs does not support \
+             include/exclude filters"
+        );
+    }
+
     mount_bind(Path::new("/dev"), &target, true)?;
     Ok(true)
 }
@@ -480,4 +718,72 @@ pub fn list_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindfs_parameters_include_and_exclude() {
+        assert_eq!(
+            bindfs_parameters(Path::new("/dev"), None, None),
+            "source=/dev"
+        );
+        assert_eq!(
+            bindfs_parameters(Path::new("/dev"), Some("null,zero"), None),
+            "source=/dev;include=null,zero"
+        );
+        assert_eq!(
+            bindfs_parameters(Path::new("/dev"), Some("null"), Some("disk")),
+            "source=/dev;include=null;exclude=disk"
+        );
+        assert_eq!(
+            bindfs_parameters(Path::new("/dev"), Some(""), Some("")),
+            "source=/dev"
+        );
+    }
+
+    #[test]
+    fn finds_filter_strings_in_module_bytes() {
+        assert!(bytes_contain(b"....include\0exclude\0....", b"include\0"));
+        assert!(bytes_contain(b"....include\0exclude\0....", b"exclude\0"));
+        assert!(!bytes_contain(b"....include\0....", b"exclude\0"));
+        assert!(!bytes_contain(b"anything", b""));
+    }
+
+    #[test]
+    fn normalizes_device_pattern_lists() {
+        assert_eq!(normalize_patterns("null, zero , random"), "null,zero,random");
+        assert_eq!(normalize_patterns(" null ,, zero "), "null,zero");
+        assert_eq!(normalize_patterns("   "), "");
+    }
+
+    #[test]
+    fn custom_dev_include_always_keeps_null() {
+        assert_eq!(
+            with_null_device("zero,random".to_string()),
+            "null,zero,random"
+        );
+        assert_eq!(
+            with_null_device("null,zero".to_string()),
+            "null,zero"
+        );
+        assert_eq!(with_null_device("n*".to_string()), "null,n*");
+        assert_eq!(with_null_device(String::new()), "null");
+    }
+
+    #[test]
+    fn default_dev_include_covers_basic_devices() {
+        for name in ["null", "zero", "random", "urandom", "tty", "ptmx"] {
+            assert!(
+                DEFAULT_DEV_INCLUDE.split(',').any(|entry| entry == name),
+                "missing default device {name}"
+            );
+        }
+        assert!(
+            !DEFAULT_DEV_INCLUDE.split(',').any(|entry| entry == "disk"),
+            "disk must not be exposed by default"
+        );
+    }
 }

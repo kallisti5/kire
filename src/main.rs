@@ -14,7 +14,7 @@ mod store;
 mod util;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 use crate::commands::RunCommand;
@@ -31,8 +31,18 @@ struct Cli {
     /// Override the data root (also KIRE_ROOT)
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+    /// Control filtered /dev mounts (also KIRE_DEV_FILTER)
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    dev_filter: Option<DevFilterArg>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DevFilterArg {
+    Auto,
+    On,
+    Off,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -253,6 +263,14 @@ fn main() {
     let cli = Cli::parse();
     if let Some(root) = &cli.root {
         std::env::set_var("KIRE_ROOT", root);
+    }
+    if let Some(dev_filter) = cli.dev_filter {
+        let value = match dev_filter {
+            DevFilterArg::Auto => "auto",
+            DevFilterArg::On => "on",
+            DevFilterArg::Off => "off",
+        };
+        std::env::set_var("KIRE_DEV_FILTER", value);
     }
     let store = match Store::open() {
         Ok(store) => store,

@@ -44,6 +44,8 @@ isolation primitive.
   log capture.
 * `-v HOST:CONTAINER[:ro]` bind mounts via Haiku's `bindfs`.
 * Native `/dev` provided by a read-only `bindfs` mount of the host's `/dev`.
+  When the installed bindfs supports `include`/`exclude`, `/dev` is filtered
+  to a safe set of device nodes; otherwise kire falls back to the full mount.
 
 ## Requirements
 
@@ -208,6 +210,20 @@ the process. For detached containers a small supervisor process (`kire
 __supervise`) stays as the parent, captures the exit code, updates state,
 unmounts, and optionally removes the container (`--rm`).
 
+When bindfs supports the `include`/`exclude` mount parameters, kire mounts a
+filtered `/dev` that exposes only safe devices (`null`, `zero`, `random`,
+`tty`, PTYs, ...) and hides host disks, graphics, input, USB, and similar
+device classes. Availability is detected with a short mount probe and shown by
+`kire info` as `bindfs /dev (filtered)` or `bindfs /dev (unfiltered)`. The
+behavior can be tuned with:
+
+* `KIRE_DEV_FILTER=auto|on|off` — `auto` (default) uses filtering when
+  available; `on` fails if it is unavailable; `off` always mounts all of
+  `/dev`.
+* `KIRE_DEV_INCLUDE=pattern,...` — override the allowlist (supports `*`/`?`;
+  `null` is always kept).
+* `KIRE_DEV_EXCLUDE=pattern,...` — add a denylist.
+
 The child process is configured with Rust's `CommandExt::pre_exec` and libc:
 
 ```
@@ -276,6 +292,9 @@ kire info
 `run` options include `-d`, `--name`, `--rm`, `-e`, `--env-file`, `-w`, `-u`,
 `--entrypoint`, `-v`, and `--allow-foreign`.
 
+Global options are `--root DIR` and `--dev-filter auto|on|off`. The latter is
+equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
+
 ## Limitations
 
 * **Haiku binaries only.** OCI is used as a packaging/transport format; Linux
@@ -285,8 +304,10 @@ kire info
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. The container shares the host network, process table, and devices
   exposed through `/dev`.
-* `/dev` is a read-only bindfs mount of the host `/dev`. This exposes host
-  devices to the chroot; chroot is not a security boundary.
+* `/dev` is a read-only bindfs mount of the host `/dev`. With a bindfs that
+  supports `include`/`exclude` it is filtered to safe device nodes; with an
+  older bindfs the full host `/dev` is exposed. Even filtered, chroot is not a
+  security boundary.
 * Container rootfs is a full copy. BFS has no hard links, reflinks, or
   overlayfs, so each container consumes its image size on disk. `--rm` is
   recommended for ephemeral workloads.

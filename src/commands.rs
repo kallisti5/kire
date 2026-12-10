@@ -740,7 +740,15 @@ pub fn info(store: &Store) -> Result<()> {
     println!("  Auth file:    {}", auth::auth_file_path().display());
     println!("  Images:       {images}");
     println!("  Containers:   {containers}");
-    println!("  Isolation:    chroot (native Haiku), bindfs /dev, no namespaces or cgroups");
+    let dev_filter = if rootfs::dev_filter_enabled(&store.tmp_dir()) {
+        "filtered"
+    } else {
+        "unfiltered"
+    };
+    println!(
+        "  Isolation:    chroot (native Haiku), bindfs /dev ({dev_filter}), \
+         no namespaces or cgroups"
+    );
     Ok(())
 }
 
