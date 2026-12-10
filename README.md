@@ -1,6 +1,8 @@
 # kire
 
-![logo](docs/kire.svg) A small Rust-based podman/docker-like container engine for *iku compatible operating systems such as [RenkuOS](https://renkuos.org), [R5 OS](https://r5-operating-system.github.io), and [Haiku](https://haiku-os.org). Linux is supported as well but not the primary audience.
+![logo](docs/kire.svg)
+
+A small Rust-based podman/docker-like container engine for *iku compatible operating systems such as [RenkuOS](https://renkuos.org), [R5 OS](https://r5-operating-system.github.io), and [Haiku](https://haiku-os.org). Linux is supported as well but not the primary audience.
 
 `kire` runs native *iku software in a chroot, borrowing the OCI image
 format for packaging, transport, and a familiar CLI. It is deliberately
