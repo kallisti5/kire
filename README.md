@@ -1,8 +1,8 @@
 # kire
 
-A small podman/docker-like container engine for **Haiku**, written in Rust.
+A small Rust-based podman/docker-like container engine for *iku compatible operating systems such as [RenkuOS](https://renkuos.org), [R5 OS](https://r5-operating-system.github.io), and [Haiku](https://haiku-os.org). Linux is supported as well but not the primary audience.
 
-`kire` runs native Haiku software in a chroot, borrowing the OCI image
+`kire` runs native *iku software in a chroot, borrowing the OCI image
 format for packaging, transport, and a familiar CLI. It is deliberately
 daemonless, like podman.
 
@@ -49,7 +49,7 @@ isolation primitive.
 
 ## Requirements
 
-* Haiku x86_64 (tested on R1/beta6, hrev59866).
+* Haiku or compatible *iku distro
 * Rust and Cargo (HaikuPorts `rust_bin`).
 * `package` (part of Haiku), `curl`, `mount`/`unmount`, and the `bindfs` kernel
   file-system add-on (all standard on current Haiku).
@@ -341,6 +341,10 @@ Defaults to `$HOME/.local/share/kire`. Override with `--root DIR` or
 
 Registry credentials default to `$HOME/.config/kire/auth.json` and can be
 overridden with `KIRE_AUTHFILE`.
+
+## Legal
+
+Haiku is a registered trademark of Haiku, Inc.
 
 ## License
 
