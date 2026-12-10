@@ -25,7 +25,7 @@ cannot be executed on Haiku: there is no Linux syscall emulation here. The
 engine executes **Haiku binaries**, with Haiku's native `chroot()` as the
 isolation primitive.
 
-![iku](docs/iku-compatible.png)
+<img src="docs/iku-compatible.svg" height="32" alt="*iku Compatible">
 
 ## Features
 
