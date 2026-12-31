@@ -486,7 +486,10 @@ checks pass there, under NVMM and under TCG.
 
 ## Legal
 
-Haiku is a registered trademark of Haiku, Inc.
+* Haiku® and the HAIKU logo® are registered trademarks of Haiku, Inc. and are developed by the Haiku Project.
+* Docker is a trademark or registered trademark of Docker, Inc. in the United States and/or other countries.
+
+All third-party trademarks are the property of their respective owners and are used solely for identification and reference purposes. Their use does not imply any affiliation with, endorsement by, sponsorship by, or approval from their respective owners.
 
 ## License
 
