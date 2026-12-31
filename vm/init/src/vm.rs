@@ -70,8 +70,30 @@ pub fn log(msg: &str) {
     send(&obj(&[("t", "log".into()), ("msg", msg.into())]));
 }
 
+// Linux UAPI values used by early_setup; libc does not expose all of them
+// consistently across targets.
+const PR_SET_DUMPABLE: libc::c_int = 4;
+
 /// proc, sys and dev for init itself, and fds 0-2 that are open.
 pub fn early_setup() {
+    // Container processes are chrooted into /newroot, but /proc/1/root would
+    // still lead back to init's own root unless init is not dumpable. They
+    // also lack CAP_SYS_PTRACE (dropped in container::spawn).
+    if unsafe {
+        libc::prctl(
+            PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        eprintln!(
+            "kire-init: PR_SET_DUMPABLE: {}",
+            io::Error::last_os_error()
+        );
+    }
     for (src, dir, fstype) in [
         ("proc", "/proc", "proc"),
         ("sysfs", "/sys", "sysfs"),

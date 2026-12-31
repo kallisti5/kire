@@ -463,6 +463,16 @@ def test_basic():
     expect(types[:2] == ["ready", "started"], "messages %r" % types, vm)
 
 
+def test_proc_init_hidden():
+    """Container processes cannot escape /newroot via /proc/1/root."""
+    vm = run("proc-init", ["/bin/sh", "-c",
+                           "cat /proc/1/root/init >/dev/null 2>&1 && echo escaped || echo blocked"])
+    code = exit_code(vm)
+    vm.finish()
+    expect(code == 0 and vm.out["stdout"] == b"blocked\n",
+           "proc/1/root: %r %r" % (code, vm.out), vm)
+
+
 def test_notfound():
     vm = run("notfound", ["no-such-command"])
     m = vm.wait_type("error")
@@ -864,7 +874,7 @@ def test_orphans():
     expect(code == 4 and vm.out["stdout"] == b"started\n", "orphans: %r %r" % (code, vm.out), vm)
 
 
-TESTS = ["unpack", "unpack_nomkfs", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
+TESTS = ["unpack", "unpack_nomkfs", "unpack_features", "basic", "proc_init_hidden", "notfound", "tty", "tty_input", "user", "network", "network_none",
          "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "volumes_9p", "build", "persist", "orphans", "python_image", "debian_image",
          "debian_symlinks", "unpack_bad_gzip", "unpack_uuid"]
 

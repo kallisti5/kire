@@ -26,6 +26,11 @@ use std::time::{Duration, Instant};
 
 const ROOT: &str = "/newroot";
 
+// Linux UAPI values for dropping CAP_SYS_PTRACE from the bounding set.
+// libc does not expose all of them consistently across targets.
+const PR_CAPBSET_DROP: libc::c_int = 24;
+const CAP_SYS_PTRACE: libc::c_ulong = 19;
+
 /// How to start a process in the container.
 #[derive(Clone, Debug)]
 struct Spec {
@@ -182,6 +187,19 @@ fn spawn(s: &Spec, hostname: &str) -> R<Child> {
             if libc::chroot(root_c.as_ptr()) != 0
                 || libc::chdir(c"/".as_ptr()) != 0
                 || libc::chdir(cwd_c.as_ptr()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Init is non-dumpable; without CAP_SYS_PTRACE (and with it
+            // removed from the bounding set so exec can't regain it), the
+            // container cannot reach init's root through /proc/1/root.
+            if libc::prctl(
+                PR_CAPBSET_DROP,
+                CAP_SYS_PTRACE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
             {
                 return Err(io::Error::last_os_error());
             }
