@@ -924,6 +924,9 @@ impl LinuxBuild {
         cwd: &str,
         user: &str,
     ) -> Result<Option<NewLayer>> {
+        if !cwd.starts_with('/') {
+            bail!("working directory must be absolute: {cwd}");
+        }
         let disk = self.current_disk(store)?;
         self.steps += 1;
         let step = self.steps;

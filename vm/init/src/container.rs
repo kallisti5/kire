@@ -143,11 +143,7 @@ fn spawn(s: &Spec, hostname: &str) -> R<Child> {
     if s.tty {
         set_env(&mut env, "TERM", "xterm");
     }
-    let cwd = if s.cwd.is_empty() {
-        "/".to_string()
-    } else {
-        s.cwd.clone()
-    };
+    let cwd = absolute_cwd(&s.cwd)?;
     // A missing cwd (WORKDIR) is created owned by the user it runs as, as
     // BuildKit does, so `USER x` + `WORKDIR /w` leaves /w writable by x.
     let _ = make_in(root, &cwd, true, |p, _| {
@@ -183,7 +179,10 @@ fn spawn(s: &Spec, hostname: &str) -> R<Child> {
     }
     unsafe {
         cmd.pre_exec(move || {
-            if libc::chroot(root_c.as_ptr()) != 0 || libc::chdir(cwd_c.as_ptr()) != 0 {
+            if libc::chroot(root_c.as_ptr()) != 0
+                || libc::chdir(c"/".as_ptr()) != 0
+                || libc::chdir(cwd_c.as_ptr()) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             libc::setsid();
@@ -245,6 +244,21 @@ fn exit_code(status: i32) -> i32 {
         128 + libc::WTERMSIG(status)
     } else {
         255
+    }
+}
+
+/// The host always sends an absolute cwd (default "/"); refuse anything
+/// else so `chdir` after `chroot` can never be resolved against init's
+/// root instead of the container's.
+fn absolute_cwd(cwd: &str) -> R<String> {
+    if cwd.is_empty() {
+        Ok("/".to_string())
+    } else if cwd.starts_with('/') {
+        Ok(cwd.to_string())
+    } else {
+        Err(Fail::other(format!(
+            "working directory must be absolute: {cwd}"
+        )))
     }
 }
 
@@ -1003,6 +1017,14 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn cwd_must_be_absolute() {
+        assert_eq!(absolute_cwd("").unwrap(), "/");
+        assert_eq!(absolute_cwd("/tmp").unwrap(), "/tmp");
+        assert!(absolute_cwd("tmp").is_err());
+        assert!(absolute_cwd("./tmp").is_err());
     }
 
     /// Debian's `/var/run -> /run` (absolute) and a relative link that

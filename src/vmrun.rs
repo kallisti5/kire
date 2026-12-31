@@ -842,6 +842,10 @@ pub fn exec(
     let spec = util::read_json::<Value>(&container::config_path(dir))?;
     let settings = settings_of(&spec)?;
     let (_, env, cwd) = process_of(&spec);
+    let cwd = workdir.unwrap_or(cwd);
+    if !cwd.starts_with('/') {
+        bail!("working directory must be absolute: {cwd}");
+    }
     let mut env = env_pairs(&env);
     for (key, value) in env_extra {
         env.retain(|(existing, _)| existing != &key);
@@ -857,7 +861,7 @@ pub fn exec(
         "t": "exec",
         "argv": argv,
         "env": env,
-        "cwd": workdir.unwrap_or(cwd),
+        "cwd": cwd,
         "user": user.unwrap_or(settings.user),
         "tty": tty,
         "stdin": interactive,
