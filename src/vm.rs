@@ -15,14 +15,14 @@ use crate::util;
 
 /// Release number of the VM kit this kire uses (release `vmkit-<N>` under
 /// [`VMKIT_URL_BASE`]).
-pub const VMKIT_VERSION: u32 = 3;
+pub const VMKIT_VERSION: u32 = 4;
 const VMKIT_SHA256_X86_64: &str =
-    "611f67e2319208a2c8fd3a6bd0308753de81bfa9461d7c6aed135440c67cf71c";
+    "3c99b417fecd6b7193c48a65d927a089ac7f17821091f0f9a17753bcf437e655";
 const VMKIT_SHA256_AARCH64: &str =
-    "73ca9e59f58c58a125661ac5c003dedccd8874d34f3f58d65e3884d97341efb9";
+    "2a590aa713204d34037d268d66efc7b76b4d46d0936dbf3e4e384280b8041462";
 /// Where the `vmkit-<N>` releases live. `KIRE_VMKIT_URL` overrides it (a
 /// mirror); the checksums above are checked either way.
-const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
+const VMKIT_URL_BASE: &str = "https://github.com/kallisti5/kire/releases/download";
 
 pub const RUNTIME_LINUX_VM: &str = "linux-vm";
 pub const DEFAULT_MEMORY_MB: u32 = 512;
