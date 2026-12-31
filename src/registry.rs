@@ -169,7 +169,12 @@ impl RegistryClient {
         let config_bytes = fs::read(&config_blob)?;
         let config: ImageConfig =
             serde_json::from_slice(&config_bytes).context("parsing image config")?;
-        if config.os != "haiku" {
+        let vm_image = crate::store::is_vm_image(&config);
+        if vm_image {
+            if let Err(err) = crate::vm::linux_image_arch(&config) {
+                eprintln!("kire: warning: {err}");
+            }
+        } else if config.os != "haiku" {
             eprintln!(
                 "kire: warning: pulled image is {}/{}; it can be stored/tagged/exported, but not run on Haiku",
                 config.os, config.architecture
@@ -197,7 +202,10 @@ impl RegistryClient {
                 layer_desc.size,
             )?;
             total_size += fs::metadata(&blob)?.len();
-            layer::apply_layer(&staging, &blob, &layer_desc.media_type)?;
+            // Linux layers are unpacked inside the VM, never on the host.
+            if !vm_image {
+                layer::apply_layer(&staging, &blob, &layer_desc.media_type)?;
+            }
         }
 
         let config_digest = manifest.config.digest.clone();
@@ -214,11 +222,14 @@ impl RegistryClient {
             created: util::now_rfc3339(),
             size: total_size,
         };
+        if vm_image {
+            let _ = fs::remove_dir_all(&staging);
+        }
         store.save_image(
             &record,
             &manifest_bytes,
             &config_bytes,
-            Some(staging.as_path()),
+            (!vm_image).then_some(staging.as_path()),
         )?;
         if reference.tag.is_some() {
             store.upsert_tag(&reference.canonical_name(), &record.digest)?;
@@ -644,6 +655,18 @@ impl RegistryClient {
     }
 }
 
+/// Plain HTTPS download (no registry auth) through the same curl wrapper the
+/// registry client uses. Used for the VM kit.
+pub fn download_url(store: &Store, url: &str, destination: &Path) -> Result<()> {
+    let client = RegistryClient::new(false, None, None);
+    let response = client.download(store, url, &Auth::None, destination)?;
+    if response.code != 200 {
+        let _ = fs::remove_file(destination);
+        bail!("HTTP {} downloading {url}", response.code);
+    }
+    Ok(())
+}
+
 fn response_body_text(response: &HttpResponse) -> String {
     let text = String::from_utf8_lossy(&response.body);
     let trimmed = text.trim();
@@ -766,7 +789,8 @@ fn choose_platform<'a>(index: &'a OciIndex, requested: Option<&str>) -> Result<&
             })
             .with_context(|| format!("no manifest for platform {requested}"));
     }
-    for (os, arch) in [("haiku", "amd64"), ("linux", "amd64")] {
+    let linux = crate::vm::host_linux_platform().unwrap_or(("linux", "amd64"));
+    for (os, arch) in [("haiku", "amd64"), linux] {
         if let Some(descriptor) = index
             .manifests
             .iter()

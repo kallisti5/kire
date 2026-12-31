@@ -1,0 +1,104 @@
+name: VM kit
+
+# Builds the Linux VM kit (kernel + initramfs) for both architectures, each
+# natively. A vmkit-<N> tag also attaches the tarballs, and the exact source
+# tarballs they were built from (GPL), to a draft release.
+on:
+  push:
+    tags: ['vmkit-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches vm/VERSION
+        if: startsWith(github.ref, 'refs/tags/vmkit-')
+        run: test "vmkit-$(cat vm/VERSION)" = "$GITHUB_REF_NAME"
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev lz4 cpio xz-utils bzip2 curl
+
+      - name: Rust for the guest init (version from vm/init/rust-toolchain.toml)
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          cd vm/init && rustup toolchain install && cargo --version
+
+      - uses: actions/cache@v6
+        with:
+          path: build/vmkit-dl
+          key: vmkit-dl-${{ hashFiles('vm/build-kit.sh') }}
+
+      - name: Build the kit
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: vm/build-kit.sh ${{ matrix.arch }}
+
+      - name: Test the kit in QEMU
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-utils \
+            ${{ matrix.arch == 'x86_64' && 'qemu-system-x86' || 'qemu-system-arm ipxe-qemu' }}
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+          b=build/vmkit-${{ matrix.arch }}/bin
+          vm/test-kit.sh ${{ matrix.arch }} $b/kernel $b/busybox $b/mke2fs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vmkit-${{ matrix.arch }}
+          path: |
+            build/kire-vmkit-*-${{ matrix.arch }}.tar.gz
+            build/kire-vmkit-*-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+      # Both architectures build from the same source tarballs.
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: vmkit-sources
+          path: build/sources/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/vmkit-')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft \
+              --title "VM kit ${GITHUB_REF_NAME#vmkit-}" \
+              --notes "Linux kernel and guest initramfs for running Linux images in kire. The source tarballs they were built from are attached; SOURCES in each kit lists them with their SHA-256."
+          fi

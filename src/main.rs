@@ -13,6 +13,10 @@ mod rootfs;
 mod runtime;
 mod store;
 mod util;
+mod vm;
+mod vmbuild;
+mod vmrun;
+mod vmvol;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -75,9 +79,27 @@ struct RunArgs {
     /// Bind-mount a host directory (HOST:CONTAINER[:ro])
     #[arg(short = 'v', long = "volume")]
     volume: Vec<String>,
-    /// Allow running a non-Haiku image (will almost certainly fail)
+    /// Allow running a non-Haiku, non-Linux image (will almost certainly fail)
     #[arg(long)]
     allow_foreign: bool,
+    /// Keep stdin open and connect it to the container
+    #[arg(short = 'i', long)]
+    interactive: bool,
+    /// Allocate a terminal (Linux images)
+    #[arg(short = 't', long)]
+    tty: bool,
+    /// Publish a port, [IP:]HOST:CONTAINER[/tcp|udp] (Linux images)
+    #[arg(short = 'p', long = "publish")]
+    publish: Vec<String>,
+    /// Network: user (default) or none (Linux images)
+    #[arg(long)]
+    network: Option<String>,
+    /// VM memory, e.g. 512m or 2g (Linux images; default 512m)
+    #[arg(short = 'm', long)]
+    memory: Option<String>,
+    /// VM CPUs (Linux images; default 2)
+    #[arg(long)]
+    cpus: Option<u32>,
     /// Image reference
     image: String,
     /// Command and arguments
@@ -192,6 +214,12 @@ enum Command {
     },
     /// Execute a command in a running container
     Exec {
+        /// Keep stdin open (Linux containers)
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// Allocate a terminal (Linux containers)
+        #[arg(short = 't', long)]
+        tty: bool,
         #[arg(short = 'e', long = "env")]
         env: Vec<String>,
         #[arg(short = 'w', long = "workdir")]
@@ -253,11 +281,22 @@ enum Command {
     },
     /// Show engine information
     Info,
+    /// Manage the VM kit and disks used for Linux images
+    #[command(subcommand)]
+    Vm(VmCommand),
     /// Show the version
     Version,
     /// Internal: container supervisor
     #[command(name = "__supervise", hide = true)]
     Supervise { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum VmCommand {
+    /// Download and verify the VM kit (kernel and initramfs)
+    Fetch,
+    /// Delete cached Linux image disks that no container uses
+    Prune,
 }
 
 fn main() {
@@ -392,12 +431,23 @@ fn dispatch(store: &Store, command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Exec {
+            interactive,
+            tty,
             env,
             workdir,
             user,
             container,
             command,
-        } => commands::exec(store, &container, command, env, workdir, user),
+        } => commands::exec(
+            store,
+            &container,
+            command,
+            env,
+            workdir,
+            user,
+            interactive,
+            tty,
+        ),
         Command::Logs { follow, container } => {
             commands::logs(store, &container, follow)?;
             Ok(0)
@@ -447,6 +497,14 @@ fn dispatch(store: &Store, command: Command) -> Result<i32> {
             commands::info(store)?;
             Ok(0)
         }
+        Command::Vm(VmCommand::Fetch) => {
+            commands::vm_fetch(store)?;
+            Ok(0)
+        }
+        Command::Vm(VmCommand::Prune) => {
+            commands::vm_prune(store)?;
+            Ok(0)
+        }
         Command::Version => {
             println!("kire {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -467,6 +525,14 @@ fn run_args(args: RunArgs, create_only: bool) -> RunCommand {
         entrypoint: args.entrypoint,
         volumes: args.volume,
         allow_foreign: args.allow_foreign,
+        vm: vm::VmOptions {
+            interactive: args.interactive,
+            tty: args.tty,
+            publish: args.publish,
+            network: args.network,
+            memory: args.memory,
+            cpus: args.cpus,
+        },
         image: args.image,
         command: args.command,
         create_only,

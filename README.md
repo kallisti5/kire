@@ -22,10 +22,87 @@ alpine:latest        9a02d613f3a6   linux/amd64    3.7 MiB    ...
 haiku:latest         b51634a2ded4   haiku/amd64    92.8 MiB   ...
 ```
 
-Linux images can be stored, tagged, exported, inspected, and pushed, but they
-cannot be executed on Haiku: there is no Linux syscall emulation here. The
-engine executes **Haiku binaries**, with Haiku's native `chroot()` as the
-isolation primitive.
+Haiku images run as **Haiku binaries**, with Haiku's native `chroot()` as the
+isolation primitive. Linux images run too, each in its own small Linux VM:
+see the next section.
+
+## Linux images
+
+kire also **runs Linux images**, not just stores them. The same commands
+work for both kinds:
+
+```
+$ kire run --rm alpine:3.20 echo hello from Linux
+hello from Linux
+$ kire run -d --name web -p 8080:80 busybox:1.36 httpd -f -p 80
+$ kire exec web ls /
+$ kire build -t myapp .        # FROM alpine, RUN apk add …, COPY …
+```
+
+**How it works.** Renku has no Linux compatibility layer, so kire does what
+podman does on macOS: every Linux container gets its own small virtual
+machine, started with QEMU.
+
+- **A VM kit** (`vm/`): a Linux 6.12 LTS kernel with everything built in, and
+  a tiny initramfs holding kire's guest init, a static busybox and `mke2fs`.
+  GitHub Actions builds it for x86_64 and aarch64 from pinned, checksummed
+  sources and publishes it as a release (`vmkit-N`); `kire vm fetch`
+  downloads and verifies it.
+- **The guest init** (`vm/init/`, Rust, static musl): PID 1 inside the VM. It
+  reads a small config disk, mounts the container's disk, sets up `/dev`,
+  the network, the hostname and the user, runs the command, relays its
+  stdin/stdout/stderr, forwards signals, runs `kire exec` sessions, reports
+  the exit code and powers the VM off.
+- **Layers are unpacked inside Linux, not on BFS.** BFS can't hold Linux
+  device nodes, ownership and xattrs faithfully, so the first run of an image
+  boots the VM in "unpack" mode, which applies the OCI layers (whiteouts
+  included) to an ext4 disk. That disk is kept as a qcow2 file and shared
+  read-only by all containers of the image; each container writes to its own
+  qcow2 overlay, so its changes survive `stop`/`start`.
+- **The host side** (`src/vm.rs`, `src/vmrun.rs`): kire builds the QEMU
+  command line, talks to the guest over virtio-serial ports (a JSON control
+  channel plus stdin, stdout and stderr), and keeps the usual container
+  lifecycle: `run`, `-it`, `-d`, `logs`, `ps`, `exec`, `stop`, `start`, `rm`.
+  New options for Linux images: `-p HOST:CONTAINER`, `--network user|none`,
+  `--memory`, `--cpus`.
+- **Volumes** (`src/vmvol.rs`): where QEMU has 9p (virtfs) support,
+  `-v HOST:CONTAINER[:ro]` shares the host folder live, read-write or
+  read-only: files the container writes are ordinary files of your user,
+  and host edits show up in the running container. Renku's packaged QEMU
+  doesn't have it yet; a patch that adds it is proposed in
+  RenkuOS/RenkuOSPorts#104.
+  Without 9p only `-v HOST:CONTAINER:ro` works: the folder is copied into
+  the VM at start and mounted read-only, and a `-v` without `:ro` is
+  refused. kire picks at each start; `KIRE_VM_9P=0` (or `off`) forces the
+  copy. kire's store is never shared or copied into a volume (a read-write
+  volume containing it is refused; a read-only one is always copied,
+  without the store).
+- **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
+  `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
+  overlay; the changes come back as an OCI layer. The result is a normal
+  linux image you can `run`, `save` and `push`. `COPY`/`ADD` take `--chown`
+  and `--chmod`; other options such as `--from` are refused.
+
+**Needs:** QEMU from HaikuPorts (`pkgman install qemu`); kire writes its
+qcow2 disks itself, so `qemu-img` is not used.
+kire uses **NVMM** acceleration on Renku kernels hrev60072+4328 or newer
+(older ones crash when an NVMM guest exits; fixed by RenkuOS/Source#1684),
+and falls back to QEMU's slower software emulation (TCG) otherwise.
+`KIRE_VM_ACCEL=nvmm|tcg` overrides. `kire info` shows what it picked.
+
+**The VM kit** is downloaded on first use (or with `kire vm fetch`) from the
+`vmkit-N` release pinned in `src/vm.rs` (`VMKIT_URL_BASE`, currently the
+releases of github.com/idumych/kire, where it was built; upstream kire
+would publish its own `vmkit-N` and change that constant), and checked
+against pinned SHA-256 sums. `KIRE_VMKIT_URL=<base URL>` downloads from a
+mirror instead; `KIRE_VMKIT=<dir>` uses a local `kernel` + `initramfs.gz`.
+
+**Status:** work in progress. Tested end to end on Renku x86_64
+(hrev60072+4685, in a VM; `tests/linux-vm.sh`, all 85 checks under NVMM
+with live 9p volumes using that patched QEMU, and earlier under TCG) and on a Linux
+host under KVM. Not yet tested: Renku on real
+hardware, aarch64, and `kire push` of a Linux image. The full design is in
+[docs/linux-vm-design.md](docs/linux-vm-design.md).
 
 ## Features
 
@@ -40,7 +117,8 @@ isolation primitive.
 * `build` — Dockerfile/Containerfile syntax with `FROM`, `RUN`, `COPY`, `ADD`,
   `ENV`, `ARG`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `SHELL`, `LABEL`,
   `EXPOSE`, and `VOLUME`.
-* `import`, `export`, `save`, `load` — rootfs tars and OCI image-layout tars.
+* `import`, `export`, `save`, `load` — rootfs tars and OCI image-layout tars
+  (`export` is for Haiku images only).
 * OCI layer handling: gzip/plain tar, whiteouts, opaque directories, hardlink
   fallback (BFS has no hard links), and safe symlink resolution below the
   rootfs.
@@ -323,10 +401,19 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 
 ## Limitations
 
-* **Haiku binaries only.** OCI is used as a packaging/transport format; Linux
-  ELF binaries and Linux syscalls are not emulated. `pull alpine` works, but
-  `run alpine` intentionally refuses unless `--allow-foreign` is passed (and
-  then the exec fails).
+* **Linux images run in a VM, not natively.** Linux ELF binaries and Linux
+  syscalls are not emulated: each Linux container is its own QEMU VM (see
+  "Linux images"). Only Linux images of the host's architecture run; a
+  Linux image of another architecture is always refused. Images that are
+  neither Haiku nor Linux are refused unless `--allow-foreign` is passed
+  (and then the exec fails).
+* **Linux images: no `export`.** Their files live on a VM disk, not on BFS;
+  `kire export` refuses them (use `kire save`). `-v` volumes are shared live
+  only with a QEMU that has 9p (virtfs) support; otherwise they must be
+  read-only (`:ro`) and are copied in at start, so the container doesn't
+  see host-side changes. In live volumes, `chown` to another owner fails on
+  Linux hosts, creating many small files is slow (~2 ms each), and writes
+  not yet flushed are lost if the VM is killed.
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. On hosts with team-jail support a container only sees and signals
   teams in its own jail; otherwise it shares the host process table. The
@@ -346,16 +433,21 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 * `load` reads the first manifest in an OCI index; multi-platform OCI layout
   archives are not selected per platform.
 * zstd-compressed OCI layers are not implemented yet; gzip and plain tar work.
-* No TTY allocation (`-t`/`-i` podman flags), no port publishing, no health
-  checks, no multi-stage builds, no `ADD` URL/tar auto-extraction, and no
+* Haiku images: no TTY allocation (`-t`/`-i` are accepted and ignored) and
+  no port publishing; Linux images have both. No health checks, no
+  multi-stage builds, no `ADD` URL/tar auto-extraction, and no
   `.dockerignore`.
-* Attached `run`/`exec` inherit the terminal; only detached runs capture
-  `logs` in `stdio.log`.
+* Haiku images: attached `run`/`exec` inherit the terminal; only detached
+  runs capture `logs` in `stdio.log`.
 * `push` is implemented against the standard registry v2 upload flow but is
   less battle-tested than `pull`.
 * Registry credentials are stored inline in a Docker-compatible `auths` file;
   external `credsStore`/credential helper configurations are not read.
-* The store has no cross-process lock; concurrent mutating commands can race.
+* The store has no global lock. Linux containers and image disks are
+  locked (a container can't be started or removed while another kire runs
+  it; an image disk is made once, and
+  `kire vm prune` skips disks in use), but other concurrent mutating
+  commands, and anything on Haiku containers, can race.
 
 ## Store location
 
@@ -364,6 +456,33 @@ Defaults to `$HOME/.local/share/kire`. Override with `--root DIR` or
 
 Registry credentials default to `$HOME/.config/kire/auth.json` and can be
 overridden with `KIRE_AUTHFILE`.
+
+## Testing Linux images on Renku
+
+`tests/linux-vm.sh` is an end-to-end check of Linux images, run on Renku
+itself: pull (alpine, debian), run, exit codes, stdin, `-it`, `-d` with
+`ps`/`logs`/`exec`/`stop`/`start`/`rm`, `-p`, `--network none`, `-v` (read-only,
+and that read-write is refused), `kire build` FROM alpine, `save`/`load`, and a Haiku image
+next to them. It prints PASS/FAIL per check and exits non-zero on failure. It
+uses its own store (`~/kire-test-root`), so your images are left alone.
+
+```sh
+sh tests/linux-vm.sh                    # inside Renku
+T_ONLY="run exit" sh tests/linux-vm.sh  # only some checks
+```
+
+From a development machine, `tests/run-on-renku.sh [REF]` copies a git ref
+into a Renku VM over SSH (`VM=<ssh alias>`), builds it with
+`cargo build --release` and runs the checks there; `KIT=<dir>` uses a local
+kernel + initramfs as `KIRE_VMKIT`, `ACCEL=tcg` forces software emulation.
+The `-it` checks need a terminal, so the runner calls them over `ssh -tt`.
+
+Measured in a Renku x86_64 VM (hrev60072+4685) that itself runs under KVM,
+so NVMM is nested and slower than on real hardware: the guest kernel reaches
+its init in about 2.4 s, `kire run --rm alpine:3.20 echo hi` takes about 4 s
+(2.4 s under TCG, where booting is cheaper when nested), and a shell loop of
+300,000 iterations takes 5 s under NVMM against 7.6 s under TCG. All 75
+checks pass there, under NVMM and under TCG.
 
 ## Legal
 

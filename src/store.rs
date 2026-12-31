@@ -276,7 +276,7 @@ impl Store {
             let record_path = entry.path().join("image.json");
             if record_path.is_file() {
                 if let Ok(record) = util::read_json::<ImageRecord>(&record_path) {
-                    if entry.path().join("rootfs").is_dir() {
+                    if entry.path().join("rootfs").is_dir() || is_vm_image(&record.config) {
                         images.push(record);
                     }
                 }
@@ -319,7 +319,7 @@ impl Store {
                 Ok::<(), anyhow::Error>(())
             })?;
         }
-        if !image_dir.join("rootfs").is_dir() {
+        if !image_dir.join("rootfs").is_dir() && !is_vm_image(&record.config) {
             bail!(
                 "image {} has no root filesystem; pulling or importing it again may help",
                 record.digest
@@ -466,6 +466,12 @@ impl Store {
         }
         Ok(record)
     }
+}
+
+/// Linux images run in a VM: their layers are never unpacked on the host, so
+/// they have no `rootfs/` directory in the store.
+pub fn is_vm_image(config: &ImageConfig) -> bool {
+    config.os == "linux"
 }
 
 pub fn parse_platform(value: &str) -> Result<(String, String, Option<String>)> {

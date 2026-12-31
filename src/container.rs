@@ -12,6 +12,8 @@ use crate::rootfs;
 use crate::runtime::{self, SpawnRequest};
 use crate::store::{ImageRecord, Store};
 use crate::util;
+use crate::vm;
+use crate::vmrun;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountSpec {
@@ -50,6 +52,15 @@ pub struct ContainerState {
     #[serde(default)]
     pub error: Option<String>,
     pub rootfs: String,
+    /// "" for Haiku containers, "linux-vm" for Linux images run in a VM.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime: String,
+}
+
+impl ContainerState {
+    pub fn is_vm(&self) -> bool {
+        self.runtime == vm::RUNTIME_LINUX_VM
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -63,6 +74,7 @@ pub struct CreateOptions {
     pub mounts: Vec<MountSpec>,
     pub auto_remove: bool,
     pub allow_foreign: bool,
+    pub vm: vm::VmOptions,
 }
 
 pub fn container_dir(store: &Store, id: &str) -> PathBuf {
@@ -156,7 +168,23 @@ pub fn create_container(
     image: &ImageRecord,
     options: &CreateOptions,
 ) -> Result<ContainerState> {
-    if !options.allow_foreign && !image.config.os.is_empty() && image.config.os != "haiku" {
+    let linux = vm::is_linux_image(&image.config);
+    if !linux {
+        let flags = options.vm.linux_only_flags();
+        if !flags.is_empty() {
+            bail!(
+                "{} only apply to Linux images; {} is {}",
+                flags.join(", "),
+                image.short_digest(),
+                image.platform()
+            );
+        }
+    }
+    if !linux
+        && !options.allow_foreign
+        && !image.config.os.is_empty()
+        && image.config.os != "haiku"
+    {
         bail!(
             "image {} is {}/{}; kire can only run Haiku binaries. \
              Use a Haiku image (kire bootstrap) or pass --allow-foreign.",
@@ -179,6 +207,13 @@ pub fn create_container(
     };
 
     let dir = container_dir(store, &id);
+    if linux {
+        let result = vmrun::create(store, image, options, &id, &name, &dir);
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        return result;
+    }
     let rootfs_dir = dir.join("rootfs");
     fs::create_dir_all(&dir)?;
     fs::create_dir_all(dir.join("logs"))?;
@@ -251,6 +286,7 @@ pub fn create_container(
         active_mounts: Vec::new(),
         error: None,
         rootfs: rootfs_dir.to_string_lossy().to_string(),
+        runtime: String::new(),
     };
 
     util::write_json(&config_path(&dir), &spec)?;
@@ -292,7 +328,7 @@ fn container_name_exists(store: &Store, name: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn resolve_argv(
+pub(crate) fn resolve_argv(
     image: &ImageConfig,
     user_args: &[String],
     entrypoint_override: Option<&[String]>,
@@ -338,7 +374,7 @@ pub fn parse_user(value: &str) -> Result<(u32, u32)> {
     Ok((uid, gid))
 }
 
-fn merge_env(base: &[String], extra: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn merge_env(base: &[String], extra: &[(String, String)]) -> Vec<(String, String)> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for item in base {
         if let Some((key, value)) = item.split_once('=') {
@@ -509,6 +545,12 @@ pub fn start_container(
 ) -> Result<ContainerState> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
+    // Held while a Linux container runs, until its supervisor is done.
+    let mut run_lock = None;
+    if state.is_vm() {
+        run_lock = Some(vmrun::claim_container(&dir, &state.name)?);
+        state = load_state(&dir)?;
+    }
     if state.status == "running" {
         if util::is_alive(state.pid) {
             bail!("container {} is already running", state.name);
@@ -528,13 +570,22 @@ pub fn start_container(
     state.finished_at = None;
     save_state(&dir, &state)?;
 
+    if state.is_vm() && !detached {
+        return vmrun::start_foreground(store, &dir, state);
+    }
     setup_mounts(store, &dir, &mut state)?;
     save_state(&dir, &state)?;
 
-    let spec = load_spec(&dir)?;
     if detached {
         let log = dir.join("logs/supervisor.log");
-        let child = match runtime::spawn_supervisor(&store.root, &state.id, &log) {
+        if let Some(lock) = &run_lock {
+            vmrun::begin_lock_handover(lock);
+        }
+        let spawned = runtime::spawn_supervisor(&store.root, &state.id, &log);
+        if run_lock.take().is_some() {
+            vmrun::end_lock_handover();
+        }
+        let child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 cleanup_mounts(&dir, &mut state);
@@ -579,6 +630,7 @@ pub fn start_container(
         bail!("timed out waiting for container {} to start", state.name);
     }
 
+    let spec = load_spec(&dir)?;
     let (argv, env, cwd, uid, gid) = spec_parts(&spec);
     let rootfs_dir = dir.join("rootfs");
     let request = SpawnRequest {
@@ -665,6 +717,9 @@ pub fn supervise(store: &Store, id: &str) -> Result<i32> {
     if state.status == "running" {
         bail!("container {} is already running", state.name);
     }
+    if state.is_vm() {
+        return vmrun::supervise(store, &dir, state);
+    }
     let spec = load_spec(&dir)?;
     let (argv, env, cwd, uid, gid) = spec_parts(&spec);
     let log_path = dir.join("logs/stdio.log");
@@ -722,6 +777,9 @@ pub fn supervise(store: &Store, id: &str) -> Result<i32> {
 pub fn stop_container(store: &Store, id_or_name: &str, timeout_secs: u64) -> Result<ContainerState> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
+    if state.is_vm() {
+        return vmrun::stop(store, &dir, state, timeout_secs);
+    }
     if state.status != "running" || !util::is_alive(state.pid) {
         state.status = "stopped".to_string();
         state.pid = 0;
@@ -762,18 +820,45 @@ pub fn stop_container(store: &Store, id_or_name: &str, timeout_secs: u64) -> Res
 pub fn remove_container(store: &Store, id_or_name: &str, force: bool) -> Result<()> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
-    if state.status == "running" && util::is_alive(state.pid) {
+    // A Linux container's supervisor may still be saving its final state
+    // after the VM exited: it counts as running until it is done.
+    let mut run_lock = None;
+    let mut busy = false;
+    if state.is_vm() {
+        match vmrun::lock_container(&dir)? {
+            vm::TryLock::Locked(lock) => run_lock = Some(lock),
+            vm::TryLock::Busy => busy = true,
+            vm::TryLock::Missing => {}
+        }
+    }
+    if busy || (state.status == "running" && util::is_alive(state.pid)) {
         if !force {
             bail!(
                 "container {} is running; stop it first or use --force",
                 state.name
             );
         }
+        run_lock = None;
         let _ = stop_container(store, &state.id, 10)?;
+        if !dir.exists() {
+            // --rm containers remove themselves when they stop.
+            return Ok(());
+        }
         state = load_state(&dir)?;
+        if state.is_vm() {
+            match vmrun::lock_container(&dir)? {
+                vm::TryLock::Locked(lock) => run_lock = Some(lock),
+                vm::TryLock::Missing => {}
+                vm::TryLock::Busy => bail!("container {} is still running", state.name),
+            }
+        }
+    }
+    if state.is_vm() {
+        let _ = fs::remove_dir_all(vmrun::run_dir(store, &state.id));
     }
     cleanup_mounts(&dir, &mut state);
     fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    drop(run_lock);
     Ok(())
 }
 
@@ -784,12 +869,27 @@ pub fn exec_container(
     env_extra: Vec<(String, String)>,
     workdir: Option<String>,
     user: Option<String>,
+    interactive: bool,
+    tty: bool,
 ) -> Result<i32> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
     refresh_state(&dir, &mut state);
     if state.status != "running" || !util::is_alive(state.pid) {
         bail!("container {} is not running", state.name);
+    }
+    if state.is_vm() {
+        return vmrun::exec(
+            store,
+            &dir,
+            &state,
+            argv,
+            env_extra,
+            workdir,
+            user,
+            interactive,
+            tty,
+        );
     }
     let spec = load_spec(&dir)?;
     let mut env = spec_env(&spec);
@@ -834,6 +934,10 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 }
 
 pub fn setup_mounts(store: &Store, dir: &Path, state: &mut ContainerState) -> Result<()> {
+    if state.is_vm() {
+        // Volumes of Linux containers are disks attached by vmrun.
+        return Ok(());
+    }
     let rootfs_dir = dir.join("rootfs");
     if rootfs::mount_dev(&rootfs_dir, &store.tmp_dir())? {
         state.active_mounts.push("dev".to_string());
@@ -860,6 +964,10 @@ pub fn setup_mounts(store: &Store, dir: &Path, state: &mut ContainerState) -> Re
 }
 
 pub fn cleanup_mounts(dir: &Path, state: &mut ContainerState) {
+    if state.is_vm() {
+        state.active_mounts.clear();
+        return;
+    }
     let rootfs_dir = dir.join("rootfs");
     let active = state.active_mounts.clone();
     for target in active.iter().rev() {

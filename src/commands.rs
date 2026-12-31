@@ -19,6 +19,8 @@ use crate::registry::RegistryClient;
 use crate::rootfs;
 use crate::store::{ImageRecord, Store};
 use crate::util;
+use crate::vm;
+use crate::vmrun;
 
 struct Cleanup(PathBuf);
 
@@ -325,6 +327,12 @@ pub fn rmi(store: &Store, targets: &[String], force: bool) -> Result<()> {
                 continue;
             }
         }
+        // Linux containers' and builds' disks are backed by the image's disk.
+        let _users = if vm::is_linux_image(&record.config) {
+            Some(lock_unused_image_disk(store, &record)?)
+        } else {
+            None
+        };
         for tag in &tags {
             store.remove_tag(tag)?;
         }
@@ -345,6 +353,7 @@ pub struct RunCommand {
     pub entrypoint: Option<String>,
     pub volumes: Vec<String>,
     pub allow_foreign: bool,
+    pub vm: crate::vm::VmOptions,
     pub image: String,
     pub command: Vec<String>,
     pub create_only: bool,
@@ -370,6 +379,7 @@ pub fn run(store: &Store, args: RunCommand) -> Result<i32> {
         mounts,
         auto_remove: args.rm,
         allow_foreign: args.allow_foreign,
+        vm: args.vm,
     };
     let state = container::create_container(store, &image, &options)?;
     if args.create_only {
@@ -514,12 +524,23 @@ pub fn exec(
     env: Vec<String>,
     workdir: Option<String>,
     user: Option<String>,
+    interactive: bool,
+    tty: bool,
 ) -> Result<i32> {
     if command.is_empty() {
         bail!("exec requires a command");
     }
     let env = parse_env(&env, &[])?;
-    container::exec_container(store, container_id, command, env, workdir, user)
+    container::exec_container(
+        store,
+        container_id,
+        command,
+        env,
+        workdir,
+        user,
+        interactive,
+        tty,
+    )
 }
 
 pub fn logs(store: &Store, container_id: &str, follow: bool) -> Result<()> {
@@ -600,6 +621,9 @@ pub fn import(store: &Store, file: &Path, reference: &str) -> Result<()> {
 
 pub fn export(store: &Store, reference: &str, file: &Path, gzip: bool) -> Result<()> {
     let image = store.resolve_image(reference)?;
+    if crate::store::is_vm_image(&image.config) {
+        bail!("export of Linux images is not supported (their files live in a VM disk); use `kire save`");
+    }
     let rootfs_dir = store.image_rootfs(&image.digest)?;
     let temp = store
         .tmp_dir()
@@ -699,11 +723,15 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
     store.put_blob_bytes(digest, &manifest_bytes)?;
 
     let rootfs_staging = staging.join("rootfs");
+    // Linux layers are unpacked by the VM, never on the host.
+    let unpack = !crate::store::is_vm_image(&config);
     let mut size = config_bytes.len() as u64;
     for layer_desc in &manifest.layers {
         let blob = store.blob_path(&layer_desc.digest)?;
         size += fs::metadata(&blob).map(|m| m.len()).unwrap_or(layer_desc.size);
-        layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        if unpack {
+            layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        }
     }
     let record = ImageRecord {
         digest: digest.to_string(),
@@ -718,7 +746,12 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
         created: util::now_rfc3339(),
         size,
     };
-    store.save_image(&record, &manifest_bytes, &config_bytes, Some(&rootfs_staging))?;
+    store.save_image(
+        &record,
+        &manifest_bytes,
+        &config_bytes,
+        unpack.then_some(rootfs_staging.as_path()),
+    )?;
     let tag = tag.unwrap_or_else(|| format!("loaded:{}", record.short_digest()));
     let tag = ImageReference::parse(&tag)?.canonical_name();
     store.upsert_tag(&tag, &record.digest)?;
@@ -756,6 +789,124 @@ pub fn info(store: &Store) -> Result<()> {
         "  Isolation:    chroot (native Haiku), bindfs /dev ({dev_filter}), \
          no namespaces or cgroups"
     );
+    match vm::Arch::host() {
+        Some(arch) => {
+            let local = vm::local_kit(store, arch);
+            let kit_version = match &local {
+                Ok(Some(kit)) => kit.version.clone(),
+                _ => vm::VMKIT_VERSION.to_string(),
+            };
+            let kit = match local {
+                Ok(Some(kit)) => format!("{} ({})", kit.version, kit.dir.display()),
+                Ok(None) => format!("{} (not downloaded; kire vm fetch)", vm::VMKIT_VERSION),
+                Err(err) => format!("{err:#}"),
+            };
+            let qemu_path = vm::find_qemu(arch);
+            let volumes = match &qemu_path {
+                Some(path) => match vm::volume_sharing(path, &kit_version) {
+                    crate::vmvol::Sharing::Live => "live (9p), read-write or :ro".to_string(),
+                    crate::vmvol::Sharing::Copy(why) => format!("read-only copies ({why})"),
+                },
+                None => "-".to_string(),
+            };
+            let qemu = qemu_path
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("qemu-system-{} not found", arch.qemu_name()));
+            println!("  Linux images: in a VM per container (linux/{})", arch.oci_name());
+            println!("  VM kit:       {kit}");
+            println!("  Accelerator:  {}", vm::detect_accel(arch).name());
+            println!("  QEMU:         {qemu}");
+            println!("  Volumes:      {volumes}");
+        }
+        None => println!("  Linux images: unsupported on this architecture"),
+    }
+    Ok(())
+}
+
+pub fn vm_fetch(store: &Store) -> Result<()> {
+    let arch = vm::Arch::host().context("Linux images need an x86_64 or aarch64 host")?;
+    let kit = vm::fetch_kit(store, arch)?;
+    println!("VM kit {} in {}", kit.version, kit.dir.display());
+    Ok(())
+}
+
+/// Lock a Linux image's disk against new users (a container being created,
+/// a build) and check that no container uses it. Hold the lock while
+/// deleting the disk.
+fn lock_unused_image_disk(store: &Store, image: &ImageRecord) -> Result<vm::FileLock> {
+    let in_use = |store: &Store| -> Result<()> {
+        if let Some((_, state)) = container::list_states(store)?
+            .into_iter()
+            .find(|(_, state)| state.is_vm() && state.image_digest == image.digest)
+        {
+            bail!(
+                "image {} is used by container {}; remove the container first",
+                image.short_digest(),
+                state.name
+            );
+        }
+        Ok(())
+    };
+    // Name the container if there is one ...
+    in_use(store)?;
+    let disk = vm::image_disk_path(store, &image.digest)?;
+    let users = vmrun::image_disk_users_lock(&disk);
+    let lock = vm::FileLock::try_exclusive(&users)?.with_context(|| {
+        format!(
+            "image {} is in use by another kire (a build or a container being created)",
+            image.short_digest()
+        )
+    })?;
+    // ... and check again under the lock: a container being created holds
+    // it until its state is saved.
+    in_use(store)?;
+    Ok(lock)
+}
+
+pub fn vm_prune(store: &Store) -> Result<()> {
+    let mut freed = 0u64;
+    let size = |path: &Path| fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    for image in store.list_images()? {
+        if !vm::is_linux_image(&image.config) {
+            continue;
+        }
+        let disk = vm::image_disk_path(store, &image.digest)?;
+        // Unfinished disks of interrupted unpacks, unless one is running.
+        let leftovers = vmrun::image_disk_leftovers(&disk);
+        if !leftovers.is_empty() {
+            if let Some(_making) = vmrun::try_lock_image_disk_making(&disk)? {
+                for leftover in leftovers {
+                    freed += size(&leftover);
+                    let _ = fs::remove_file(&leftover);
+                }
+            }
+        }
+        if !disk.is_file() {
+            continue;
+        }
+        let Ok(_lock) = lock_unused_image_disk(store, &image) else {
+            continue;
+        };
+        freed += size(&disk);
+        fs::remove_file(&disk).with_context(|| format!("removing {}", disk.display()))?;
+        println!("deleted disk of {}", image.short_digest());
+    }
+    // Work directories of unpack and build VMs whose kire was killed.
+    if let Ok(entries) = fs::read_dir(store.tmp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if !vmrun::TEMP_DIR_PREFIXES.iter().any(|p| name.starts_with(p))
+                || !path.join(vmrun::TEMP_DIR_LOCK).is_file()
+            {
+                continue;
+            }
+            if let Ok(Some(_lock)) = vm::FileLock::try_exclusive(&path.join(vmrun::TEMP_DIR_LOCK)) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+    println!("freed {}", util::human_size(freed));
     Ok(())
 }
 

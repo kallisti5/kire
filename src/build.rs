@@ -15,6 +15,7 @@ use crate::rootfs;
 use crate::runtime::{self, SpawnRequest};
 use crate::store::{ImageRecord, Store};
 use crate::util;
+use crate::vmbuild::{LinuxBuild, NewLayer};
 
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
@@ -104,7 +105,14 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
     let rootfs_dir = build_dir.join("rootfs");
     let work_dir = build_dir.join("work");
     fs::create_dir_all(&work_dir)?;
-    rootfs::copy_tree(&store.image_rootfs(&base.digest)?, &rootfs_dir)?;
+    // Linux images: layers stay packed; RUN steps run in a VM (vmbuild.rs).
+    let linux = crate::store::is_vm_image(&base.config);
+    let mut vm_build = if linux {
+        Some(LinuxBuild::new(store, &base, build_dir.join("vm"))?)
+    } else {
+        rootfs::copy_tree(&store.image_rootfs(&base.digest)?, &rootfs_dir)?;
+        None
+    };
 
     let mut config = base.config.clone();
     let mut env = config
@@ -126,11 +134,13 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
     let mut entrypoint = config.config.entrypoint.clone();
     let mut cmd = config.config.cmd.clone();
     let mut user = config.config.user.clone();
+    let mut shell_set = config.config.shell.is_some();
+    let default_shell = if linux { "/bin/sh" } else { "/boot/system/bin/sh" };
     let mut shell = config
         .config
         .shell
         .clone()
-        .unwrap_or_else(|| vec!["/boot/system/bin/sh".to_string(), "-c".to_string()]);
+        .unwrap_or_else(|| vec![default_shell.to_string(), "-c".to_string()]);
     let mut labels = config.config.labels.clone().unwrap_or_default();
     let mut exposed = config.config.exposed_ports.clone().unwrap_or_default();
     let mut volumes = config.config.volumes.clone().unwrap_or_default();
@@ -168,8 +178,11 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                 } else {
                     Path::new(&workdir).join(value).to_string_lossy().to_string()
                 };
-                layer::ensure_dir(&rootfs_dir, Path::new(workdir.trim_start_matches('/')))
-                    .with_context(|| format!("creating WORKDIR {workdir}"))?;
+                // Linux: the guest creates a missing working directory itself.
+                if vm_build.is_none() {
+                    layer::ensure_dir(&rootfs_dir, Path::new(workdir.trim_start_matches('/')))
+                        .with_context(|| format!("creating WORKDIR {workdir}"))?;
+                }
                 history.push(empty_history(format!("WORKDIR {workdir}")));
             }
             "USER" => {
@@ -199,6 +212,7 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                 shell = parse_json_array(&instruction.args)?.with_context(|| {
                     "SHELL must use JSON array syntax, e.g. [\"/bin/sh\", \"-c\"]"
                 })?;
+                shell_set = true;
                 history.push(empty_history("SHELL".to_string()));
             }
             "LABEL" => {
@@ -238,8 +252,28 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                     ));
                     argv
                 };
+                let created_by = format!("RUN {}", instruction.args.trim());
+                if let Some(vm_build) = &mut vm_build {
+                    let env_pairs = merge_env(&env, &arg_values, true);
+                    let layer = vm_build
+                        .run(store, argv, env_pairs, &workdir, &user)
+                        .with_context(|| {
+                            format!("RUN failed at line {}: {}", instruction.line, instruction.args)
+                        })?;
+                    match layer {
+                        Some(layer) => push_layer(
+                            layer,
+                            created_by,
+                            &mut new_layers,
+                            &mut new_diff_ids,
+                            &mut history,
+                        ),
+                        None => history.push(empty_history(created_by)),
+                    }
+                    continue;
+                }
                 let before = layer::snapshot(&rootfs_dir)?;
-                let env_pairs = merge_env(&env, &arg_values);
+                let env_pairs = merge_env(&env, &arg_values, false);
                 let (uid, gid) = crate::container::parse_user(&user)?;
                 let request = SpawnRequest {
                     rootfs: rootfs_dir.clone(),
@@ -270,13 +304,28 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                     &work_dir,
                     &before,
                     &after,
-                    format!("RUN {}", instruction.args.trim()),
+                    created_by,
                     &mut new_layers,
                     &mut new_diff_ids,
                     &mut history,
                 )?;
             }
             "COPY" | "ADD" => {
+                if let Some(vm_build) = &mut vm_build {
+                    let (flags, words) = parse_copy_flags(&instruction.args)?;
+                    let layer = copy_linux(vm_build, store, &context, &workdir, &flags, &words, &arg_values, &env)
+                        .with_context(|| {
+                            format!("{} failed at line {}", instruction.name, instruction.line)
+                        })?;
+                    push_layer(
+                        layer,
+                        format!("{} {}", instruction.name, instruction.args.trim()),
+                        &mut new_layers,
+                        &mut new_diff_ids,
+                        &mut history,
+                    );
+                    continue;
+                }
                 let words = parse_copy_words(&instruction.args)?;
                 let before = layer::snapshot(&rootfs_dir)?;
                 copy_into_rootfs(
@@ -320,7 +369,9 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
     config.config.entrypoint = entrypoint;
     config.config.cmd = cmd;
     config.config.user = user;
-    config.config.shell = Some(shell);
+    // Haiku images always record SHELL (as before Linux support); Linux
+    // ones only when set, like Docker.
+    config.config.shell = if shell_set || !linux { Some(shell) } else { None };
     config.config.labels = if labels.is_empty() { None } else { Some(labels) };
     config.config.exposed_ports = if exposed.is_empty() { None } else { Some(exposed) };
     config.config.volumes = if volumes.is_empty() { None } else { Some(volumes) };
@@ -374,12 +425,61 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
         created: util::now_rfc3339(),
         size,
     };
-    store.save_image(&record, &manifest_bytes, &config_bytes, Some(&rootfs_dir))?;
+    let staging = if linux { None } else { Some(rootfs_dir.as_path()) };
+    store.save_image(&record, &manifest_bytes, &config_bytes, staging)?;
     if let Some(tag) = &options.tag {
         store.upsert_tag(tag, &manifest_digest)?;
     }
     let _ = fs::remove_dir_all(&build_dir);
     Ok(record)
+}
+
+fn push_layer(
+    layer: NewLayer,
+    created_by: String,
+    new_layers: &mut Vec<Descriptor>,
+    new_diff_ids: &mut Vec<String>,
+    history: &mut Vec<History>,
+) {
+    new_layers.push(layer.descriptor);
+    new_diff_ids.push(layer.diff_id);
+    history.push(History {
+        created: Some(util::now_rfc3339()),
+        created_by: Some(created_by),
+        author: None,
+        comment: None,
+        empty_layer: None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_linux(
+    vm_build: &mut LinuxBuild,
+    store: &Store,
+    context: &Path,
+    workdir: &str,
+    flags: &[String],
+    words: &[String],
+    build_args: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> Result<NewLayer> {
+    let destination = expand(words.last().unwrap(), build_args, env);
+    let destination = if destination.starts_with('/') {
+        destination
+    } else {
+        // Keep a trailing '/': it means "into this directory".
+        let slash = if destination.ends_with('/') { "/" } else { "" };
+        format!(
+            "{}{slash}",
+            Path::new(workdir).join(&destination).to_string_lossy().trim_end_matches('/')
+        )
+    };
+    let mut sources = Vec::new();
+    for source in &words[..words.len() - 1] {
+        sources.push(resolve_context_path(context, &expand(source, build_args, env))?);
+    }
+    let flags: Vec<String> = flags.iter().map(|flag| expand(flag, build_args, env)).collect();
+    vm_build.copy(store, &sources, &destination, &flags)
 }
 
 fn commit_layer(
@@ -554,6 +654,26 @@ fn parse_copy_words(args: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
+/// Linux builds: split COPY/ADD arguments into leading `--flag=value`
+/// options and the sources + destination (shell words or a JSON array).
+fn parse_copy_flags(args: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let mut flags = Vec::new();
+    let mut rest = args.trim_start();
+    while rest.starts_with("--") {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        flags.push(rest[..end].to_string());
+        rest = rest[end..].trim_start();
+    }
+    let words = match parse_json_array(rest)? {
+        Some(values) => values,
+        None => shell_words(rest)?,
+    };
+    if words.len() < 2 {
+        bail!("COPY/ADD needs at least one source and a destination");
+    }
+    Ok((flags, words))
+}
+
 fn copy_into_rootfs(
     context: &Path,
     rootfs_dir: &Path,
@@ -643,7 +763,7 @@ fn resolve_context_path(context: &Path, value: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn container_rel(value: &str) -> Result<PathBuf> {
+pub(crate) fn container_rel(value: &str) -> Result<PathBuf> {
     if !value.starts_with('/') {
         bail!("container destination must be absolute: {value}");
     }
@@ -665,12 +785,20 @@ fn rootfs_path(rootfs_dir: &Path, container_path: &str) -> Result<PathBuf> {
 fn merge_env(
     env: &BTreeMap<String, String>,
     build_args: &BTreeMap<String, String>,
+    linux: bool,
 ) -> Vec<(String, String)> {
     let mut map = env.clone();
-    map.entry("PATH".to_string())
-        .or_insert_with(|| "/boot/system/bin:/bin".to_string());
-    map.entry("HOME".to_string())
-        .or_insert_with(|| "/boot/home".to_string());
+    if linux {
+        // HOME is set by the guest from the user's passwd entry.
+        map.entry("PATH".to_string()).or_insert_with(|| {
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+        });
+    } else {
+        map.entry("PATH".to_string())
+            .or_insert_with(|| "/boot/system/bin:/bin".to_string());
+        map.entry("HOME".to_string())
+            .or_insert_with(|| "/boot/home".to_string());
+    }
     for (key, value) in build_args {
         map.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -774,10 +902,224 @@ mod tests {
     }
 
     #[test]
+    fn splits_copy_flags_from_words() {
+        let (flags, words) =
+            parse_copy_flags("--chown=app:app --chmod=755 [\"a b\", \"/dst/\"]").unwrap();
+        assert_eq!(flags, vec!["--chown=app:app", "--chmod=755"]);
+        assert_eq!(words, vec!["a b", "/dst/"]);
+        let (flags, words) = parse_copy_flags("src /dst").unwrap();
+        assert!(flags.is_empty());
+        assert_eq!(words, vec!["src", "/dst"]);
+    }
+
+    /// A Linux base image in a fresh store: one gzip layer, os linux/arm64.
+    fn linux_base(store: &Store) -> ImageRecord {
+        use crate::oci::{ImageConfig, MEDIA_TYPE_OCI_CONFIG};
+        let tar_path = store.tmp_dir().join("base.tar");
+        let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+        for (path, kind, mode, data) in [
+            ("etc", tar::EntryType::Directory, 0o755, ""),
+            ("etc/passwd", tar::EntryType::Regular, 0o644, "root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n"),
+            ("etc/motd", tar::EntryType::Regular, 0o644, "welcome\n"),
+            ("usr", tar::EntryType::Directory, 0o755, ""),
+            ("usr/local", tar::EntryType::Directory, 0o755, ""),
+            ("usr/local/bin", tar::EntryType::Directory, 0o755, ""),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(mode);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, data.as_bytes()).unwrap();
+        }
+        builder.into_inner().unwrap();
+        let (digest, diff_id, size) = store.store_layer_tar(&tar_path).unwrap();
+        let mut config = ImageConfig {
+            os: "linux".into(),
+            architecture: "arm64".into(),
+            rootfs: RootFs { fs_type: "layers".into(), diff_ids: vec![diff_id] },
+            history: vec![History { created_by: Some("base".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        config.config.env = vec!["PATH=/usr/bin:/bin".into()];
+        config.config.cmd = Some(vec!["/bin/sh".into()]);
+        let config_bytes = serde_json::to_vec(&config).unwrap();
+        let config_digest = util::sha256_bytes(&config_bytes);
+        let manifest = OciManifest {
+            schema_version: 2,
+            media_type: Some(MEDIA_TYPE_OCI_MANIFEST.into()),
+            config: Descriptor::new(MEDIA_TYPE_OCI_CONFIG, config_digest.clone(), config_bytes.len() as u64),
+            layers: vec![Descriptor::new(MEDIA_TYPE_OCI_LAYER_GZIP, digest, size)],
+            annotations: None,
+            subject: None,
+            artifact_type: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let record = ImageRecord {
+            digest: util::sha256_bytes(&manifest_bytes),
+            media_type: MEDIA_TYPE_OCI_MANIFEST.into(),
+            manifest,
+            config_digest,
+            config,
+            created: util::now_rfc3339(),
+            size,
+        };
+        store.save_image(&record, &manifest_bytes, &config_bytes, None).unwrap();
+        let tag = ImageReference::parse("linuxbase:test").unwrap().canonical_name();
+        store.upsert_tag(&tag, &record.digest).unwrap();
+        record
+    }
+
+    fn layer_paths(store: &Store, descriptor: &Descriptor) -> Vec<(String, u64)> {
+        let blob = store.blob_path(&descriptor.digest).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(blob).unwrap()));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.path().unwrap().to_string_lossy().to_string(), e.header().uid().unwrap())
+            })
+            .collect()
+    }
+
+    /// A Linux build without RUN needs no VM: check the layers, config,
+    /// history and manifest, then save and load the result.
+    #[test]
+    fn builds_linux_image_without_run_and_round_trips_save_load() {
+        let root = std::env::temp_dir().join(format!("kire-build-test-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
+        let store = Store::with_root(root.join("store"));
+        store.ensure().unwrap();
+        let base = linux_base(&store);
+
+        let ctx = root.join("ctx");
+        fs::create_dir_all(ctx.join("app")).unwrap();
+        fs::write(ctx.join("hello.sh"), "#!/bin/sh\necho hello\n").unwrap();
+        fs::write(ctx.join("app/main.txt"), "main").unwrap();
+        fs::write(
+            ctx.join("Containerfile"),
+            "FROM linuxbase:test\n\
+             ENV GREETING=hi OWNER=app\n\
+             COPY hello.sh /usr/local/bin\n\
+             WORKDIR /srv\n\
+             COPY --chown=$OWNER app ./\n\
+             LABEL org.example=yes\n\
+             CMD [\"hello.sh\"]\n",
+        )
+        .unwrap();
+        let options = BuildOptions { tag: Some("built:linux".into()), no_pull: true, ..Default::default() };
+        let image = build(&store, &ctx, &options).unwrap();
+
+        assert_eq!(image.config.os, "linux");
+        assert_eq!(image.config.architecture, "arm64");
+        assert!(!store.image_rootfs(&image.digest).unwrap().exists());
+        let layers = &image.manifest.layers;
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].digest, base.manifest.layers[0].digest);
+        let diff_ids = &image.config.rootfs.diff_ids;
+        assert_eq!(diff_ids.len(), 3);
+        for (layer, diff_id) in layers.iter().zip(diff_ids) {
+            let blob = store.blob_path(&layer.digest).unwrap();
+            assert_eq!(util::sha256_file(&blob).unwrap(), layer.digest);
+            assert_eq!(fs::metadata(&blob).unwrap().len(), layer.size);
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(fs::File::open(&blob).unwrap()), &mut raw).unwrap();
+            assert_eq!(&util::sha256_bytes(&raw), diff_id);
+        }
+        let copy1 = layer_paths(&store, &layers[1]);
+        assert!(copy1.contains(&("usr/local/bin/hello.sh".to_string(), 0)), "{copy1:?}");
+        let copy2 = layer_paths(&store, &layers[2]);
+        assert!(copy2.contains(&("srv/main.txt".to_string(), 1000)), "{copy2:?}");
+
+        // History: base + ENV, COPY, WORKDIR, COPY, LABEL, CMD; only the
+        // COPYs carry layers.
+        let history = &image.config.history;
+        assert_eq!(history.len(), 7);
+        let with_layers = history.iter().filter(|h| h.empty_layer != Some(true)).count();
+        assert_eq!(with_layers, 3);
+        assert_eq!(history[2].created_by.as_deref(), Some("COPY hello.sh /usr/local/bin"));
+        assert!(image.config.config.env.contains(&"GREETING=hi".to_string()));
+        assert_eq!(image.config.config.working_dir, "/srv");
+        assert_eq!(image.config.config.cmd, Some(vec!["hello.sh".to_string()]));
+        assert!(image.config.config.shell.is_none());
+        assert_eq!(image.manifest.config.digest, image.config_digest);
+        let stored_config = fs::read(store.blob_path(&image.config_digest).unwrap()).unwrap();
+        assert_eq!(util::sha256_bytes(&stored_config), image.config_digest);
+        assert!(store.list_images().unwrap().iter().any(|i| i.digest == image.digest));
+
+        // save, then load into an empty store: same digests, no rootfs.
+        let archive = root.join("built.tar");
+        crate::commands::save(&store, "built:linux", &archive).unwrap();
+        let store2 = Store::with_root(root.join("store2"));
+        crate::commands::load(&store2, &archive, Some("again:linux".into())).unwrap();
+        let loaded = store2.resolve_image("again:linux").unwrap();
+        assert_eq!(loaded.digest, image.digest);
+        assert_eq!(loaded.config.os, "linux");
+        assert!(!store2.image_rootfs(&loaded.digest).unwrap().exists());
+        for layer in &loaded.manifest.layers {
+            assert!(store2.has_blob(&layer.digest));
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn tokenizes_quoted_words() {
         assert_eq!(
             shell_words("COPY \"hello world\" /dest").unwrap(),
             vec!["COPY", "hello world", "/dest"]
         );
+    }
+
+    /// A Haiku build's config (timestamps and layer ids aside) is the
+    /// same as before Linux support: SHELL is always recorded, COPY flags
+    /// are ignored. KIRE_PRINT_HAIKU_CONFIG=1 prints it for comparing.
+    #[test]
+    fn haiku_build_config_is_unchanged() {
+        let root = std::env::temp_dir().join(format!("kire-haiku-build-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
+        let store = Store::with_root(root.join("store"));
+        store.ensure().unwrap();
+        let staging = root.join("base");
+        fs::create_dir_all(staging.join("boot/home")).unwrap();
+        fs::write(staging.join("boot/home/readme"), "base\n").unwrap();
+        let tag = ImageReference::parse("haikubase:test").unwrap().canonical_name();
+        store
+            .create_single_layer_image(Some(&tag), &staging, crate::oci::ImageConfig::default(), Vec::new())
+            .unwrap();
+        let ctx = root.join("ctx");
+        fs::create_dir_all(&ctx).unwrap();
+        fs::write(ctx.join("f.txt"), "f\n").unwrap();
+        fs::write(ctx.join("g.txt"), "g\n").unwrap();
+        fs::write(
+            ctx.join("Containerfile"),
+            "FROM haikubase:test\n\
+             ARG V=1\n\
+             ENV A=b PATH=/boot/system/bin\n\
+             WORKDIR /app\n\
+             COPY --chown=user f.txt ./\n\
+             COPY [\"g.txt\", \"/g/\"]\n\
+             LABEL l=1\n\
+             EXPOSE 80\n\
+             VOLUME /data\n\
+             USER user\n\
+             ENTRYPOINT [\"/bin/x\"]\n\
+             CMD [\"y\"]\n",
+        )
+        .unwrap();
+        let options = BuildOptions { tag: Some("built:haiku".into()), no_pull: true, ..Default::default() };
+        let image = build(&store, &ctx, &options).unwrap();
+        let bytes = fs::read(store.blob_path(&image.config_digest).unwrap()).unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        config.as_object_mut().unwrap().remove("created");
+        config["rootfs"]["diff_ids"] = serde_json::Value::Null;
+        for h in config["history"].as_array_mut().unwrap() {
+            h.as_object_mut().unwrap().remove("created");
+        }
+        let text = serde_json::to_string_pretty(&config).unwrap();
+        if std::env::var_os("KIRE_PRINT_HAIKU_CONFIG").is_some() {
+            println!("HAIKU-CONFIG-BEGIN\n{text}\nHAIKU-CONFIG-END");
+        }
+        assert_eq!(config["config"]["Shell"], serde_json::json!(["/boot/system/bin/sh", "-c"]), "{text}");
+        assert_eq!(image.manifest.layers.len(), 3);
     }
 }
